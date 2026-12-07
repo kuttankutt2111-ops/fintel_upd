@@ -34,7 +34,7 @@ st.html("""<style>
 .fa table{width:100%;border-collapse:collapse;font-size:13px}
 .fa th{background:#F1F4F8;text-align:left;font-weight:500;color:#64748B;padding:7px 8px;border-bottom:1px solid #DCE2E9;position:sticky;top:0}
 .fa td{padding:7px 8px;border-bottom:1px solid #EEF2F6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
-.fa .scroll{overflow-x:auto;min-width:0;max-width:100%;padding-bottom:5px}.fa td:first-child{max-width:360px}.fa td a{white-space:normal;overflow-wrap:anywhere}.fa .nr .m{color:#475569}.fa .g2>.card{min-width:0;overflow:hidden}
+.fa .scroll{overflow-x:auto;min-width:0;max-width:100%;padding-bottom:5px;max-height:none}.fa .scroll table{min-width:max-content}.fa .scroll .nr{max-width:100%;overflow-wrap:anywhere}.fa td:first-child{max-width:360px}.fa td a{white-space:normal;overflow-wrap:anywhere}.fa .nr .m{color:#475569}.fa .g2>.card{min-width:0;overflow:hidden}
 .fa .pos{color:#16805D}.fa .neg{color:#C44444}.fa .neu{color:#A47725}
 .fa .nr{padding:8px 0;border-bottom:1px solid #E4E9EF}.fa .nr:last-child{border:none}
 .fa .nh{font-size:14px;font-weight:500;line-height:1.4;margin:3px 0}
@@ -141,24 +141,6 @@ def gridtable(title,headers,rows,height=420):
     body=''.join('<tr>'+''.join(f'<td class="{color}">{value}</td>' for value,color in row)+'</tr>' for row in rows)
     if not body: body=f'<tr><td colspan="{len(headers)}">No records available yet.</td></tr>'
     return f'<div class="card"><div class="ttl">{h(title)}</div><div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div></div>'
-def page_rows(rows,key,size=10):
-    # Native controls and persistent page state avoid losing table position
-    # when the auto-refresh fragment replaces HTML.
-    count=len(rows)
-    pages=max(1,(count+size-1)//size)
-    state_key='page_number_'+key
-    page=max(0,min(int(st.session_state.get(state_key,0)),pages-1))
-    if pages>1:
-        prev,info,nxt=st.columns([1,2,1])
-        with prev:
-            if st.button('Previous',key=key+'_previous',disabled=page==0): page-=1
-        with nxt:
-            if st.button('Next',key=key+'_next',disabled=page>=pages-1): page+=1
-        with info:
-            st.markdown(f'**{page*size+1}–{min(count,(page+1)*size)} of {count}**')
-    st.session_state[state_key]=page
-    return rows[page*size:(page+1)*size]
-
 def cell(v): return (h(v),'')
 def num(v,kind=''): return (h(number(v,kind)),signed(v) if kind=='pct' and v is not None else '')
 def fetched_news(sym=None):
@@ -297,10 +279,10 @@ def market():
        ('Negative sentiment',sum(r['sentiment']=='negative' for r in rows),'neg'),('Neutral sentiment',sum(r['sentiment']=='neutral' for r in rows),'neu')]))
     left,right=st.columns([7,3],gap='small')
     with left:
-        html(gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score'],page_rows(overview_rows,'market_overview',12)))
+        html(gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score'],overview_rows))
     with right:
-        html(news_panel(page_rows(news,'market_news',5)))
-    html(gridtable('Movement alerts (≥0.1%)',['Ticker','Move %','Price','Related news','Sentiment'],page_rows(alert_rows,'market_alerts',10)))
+        html(news_panel(news))
+    html(gridtable('Movement alerts (≥0.1%)',['Ticker','Move %','Price','Related news','Sentiment'],alert_rows))
 def analytics(hours, follow=True):
     keepalive()
     latest=cached("""SELECT m.price,m.event_time,m.processed_at,g.window_end,g.close,g.win_pct
@@ -490,17 +472,16 @@ def analytics(hours, follow=True):
                     config={'scrollZoom':False,'displaylogo':False,'doubleClick':False if follow else 'reset','displayModeBar':not follow})
             else: html(waiting('Waiting for the first processed stock observation'))
     with right:
-        html(news_panel(page_rows(feed,'company_news_'+symbol,5),'Latest market news · '+symbol))
+        html(news_panel(feed,'Latest market news · '+symbol))
     search_mark('price_chart',not series.empty and (now()-series.event_time.max()).total_seconds()<=30)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
-    article_page=page_rows(articles,'reaction_'+symbol,10)
     html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','5m return','Window (IST)','Published (IST)','Fetched (IST)'],
         [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),
-          num(r['ret5'],'pct'),cell((fmt(r['gold_window_start'])+' – '+r['gold_window_end'].astimezone(IST).strftime('%H:%M:%S')+(' · Joined window' if r['gold_integrated'] else ' · Stock only')) if r['gold_window_end'] else '—'),cell(fmt(r['published_at'])),cell(fmt(r['fetched_at']))] for r in article_page],300)+
+          num(r['ret5'],'pct'),cell((fmt(r['gold_window_start'])+' – '+r['gold_window_end'].astimezone(IST).strftime('%H:%M:%S')+(' · Joined window' if r['gold_integrated'] else ' · Stock only')) if r['gold_window_end'] else '—'),cell(fmt(r['published_at'])),cell(fmt(r['fetched_at']))] for r in articles],300)+
         '')
     with st.expander('Integrated 5-minute windows',expanded=True):
-        html(integrated_window_table(page_rows(windows,'windows_'+symbol,10)))
+        html(integrated_window_table(windows))
     search_report()
 @st.cache_data(ttl=10,show_spinner=False,max_entries=8)
 def cached_summary(rid): return summarize(rid)
