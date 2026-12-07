@@ -169,34 +169,28 @@ def freshness(at):
 def waiting(message):
     return '<div class="cap"><span class="loading" role="status" aria-label="Loading"></span>'+h(message)+'</div>'
 
-def stock_gold_rows(sym=None):
-    where='WHERE symbol=%s' if sym else ''
-    return cached("""SELECT symbol,window_start,window_end,open,high,low,close,tick_count,
-        100*(close/nullif(open,0)-1) AS change_pct
-        FROM gold_stock """+where+" ORDER BY window_end DESC LIMIT 50",(sym,) if sym else ())
+def integrated_window_rows(sym):
+    # Preserve every finalized stock window, including those without eligible news.
+    # Sentiment comes only from the actual matching Gold join, not the latest article.
+    return cached("""SELECT g.symbol,g.window_start,g.window_end,g.open,g.high,g.low,g.close,
+        g.tick_count,100*(g.close/nullif(g.open,0)-1) AS change_pct,
+        j.news_count,j.avg_sentiment
+        FROM gold_stock g LEFT JOIN gold_join j
+          ON j.symbol=g.symbol AND j.window_start=g.window_start AND j.window_end=g.window_end
+        WHERE g.symbol=%s ORDER BY g.window_end DESC LIMIT 50""",(sym,))
 
-def stock_gold_table(rows):
-    return gridtable('Finalized Gold stock windows · 5m / 1m slide',
-        ['Ticker','Window end (IST)','Open','High','Low','Close','Ticks','Return'],
-        [[cell(r['symbol']),cell(fmt(r['window_end'])),num(r['open'],'price'),num(r['high'],'price'),
-          num(r['low'],'price'),num(r['close'],'price'),cell(r['tick_count']),num(r['change_pct'],'pct')] for r in rows],260)
+def integrated_window_table(rows):
+    def sentiment_cell(score):
+        if score is None: return cell('No match')
+        label='positive' if score>0 else 'negative' if score<0 else 'neutral'
+        return (h(label.title()),sentiment(label))
+    return gridtable('Integrated stock & news windows',
+        ['Ticker','Window start (IST)','Window end (IST)','Open','High','Low','Close','Ticks','Return','News count','Sentiment','Score'],
+        [[cell(r['symbol']),cell(fmt(r['window_start'])),cell(fmt(r['window_end'])),
+          num(r['open'],'price'),num(r['high'],'price'),num(r['low'],'price'),num(r['close'],'price'),
+          cell(r['tick_count']),num(r['change_pct'],'pct'),cell(r['news_count']),
+          sentiment_cell(r['avg_sentiment']),num(r['avg_sentiment'],'score')] for r in rows],300)
 
-def gold_rows(sym=None):
-    where='WHERE symbol=%s' if sym else ''
-    return cached("""SELECT symbol,window_start,window_end,close,price_change_pct,avg_sentiment,news_count
-        FROM gold_join """+where+""" ORDER BY window_end DESC LIMIT 50""",(sym,) if sym else ())
-def alert_label(row):
-    score=row.get('avg_sentiment'); move=row.get('price_change_pct')
-    if score is None or move is None: return '—'
-    if score<=-.6 and move<0: return 'NEG_SENT'
-    if score*move<0 and abs(score)>=.5 and abs(move)>=.05: return 'DIVERGENCE'
-    return '—'
-def gold_table(rows):
-    return gridtable('Recent integrated Gold windows · 5m / 1m slide',
-        ['Ticker','Window end','Price (₹)','Chg %','Matched sentiment','Gold score','Alert'],
-        [[cell(r['symbol']),cell(fmt(r['window_end'])),num(r['close'],'price'),num(r['price_change_pct'],'pct'),
-          cell('Positive' if r['avg_sentiment']>0 else 'Negative' if r['avg_sentiment']<0 else 'Neutral') if r['avg_sentiment'] is not None else cell(None),
-          num(r['avg_sentiment'],'score'),cell(alert_label(r))] for r in rows],260)
 def latest_news(sym=None):
     return cached("""SELECT symbol,headline,publisher,url,published_at,available_at,sentiment,score,timestamp_source,silver_projected_at
         FROM classified_news WHERE silver_projected_at IS NOT NULL AND (published_at>=now()-(%s*interval '1 hour') OR available_at>=now()-interval '24 hours')"""+
@@ -417,8 +411,8 @@ def analytics(hours, follow=True):
         [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),num(r['ref_price'],'price'),
           num(r['ret5'],'pct'),cell((fmt(r['gold_window_start'])+' – '+r['gold_window_end'].astimezone(IST).strftime('%H:%M:%S')+(' · Joined window' if r['gold_integrated'] else ' · Stock only')) if r['gold_window_end'] else '—'),cell(fmt(r['published_at']))] for r in articles[:30]],300)+
         '')
-    with st.expander('5-minute stock windows'):
-        html(stock_gold_table(stock_gold_rows(symbol)))
+    with st.expander('Integrated 5-minute windows'):
+        html(integrated_window_table(integrated_window_rows(symbol)))
     search_report()
 @st.cache_data(ttl=10,show_spinner=False,max_entries=8)
 def cached_summary(rid): return summarize(rid)
