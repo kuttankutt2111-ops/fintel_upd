@@ -1,4 +1,6 @@
-import logging,signal,threading,subprocess,os
+import logging,signal,threading,subprocess,os,faulthandler
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
 from .common.settings import log_setup, flag, DATA
 from .common.spark import session,scheduler_pool
 from .bronze import job as bronze
@@ -8,13 +10,30 @@ from .audit.progress import Progress
 LOG=logging.getLogger(__name__)
 def main():
     log_setup(); stop=threading.Event()
+    log_dir=Path(os.getenv('FINTEL_LOG_DIR',str(Path.home()/'fintel-logs')))
+    log_dir.mkdir(parents=True,exist_ok=True)
+    failure_log=RotatingFileHandler(log_dir/'ENGINE_FAILURES.log',maxBytes=4*1024*1024,backupCount=2)
+    failure_log.setLevel(logging.ERROR)
+    failure_log.setFormatter(logging.getLogger().handlers[0].formatter)
+    logging.getLogger().addHandler(failure_log)
+    # A native abort may bypass Python exception handlers.
+    native_log=open(log_dir/'ENGINE_NATIVE_CRASH.log','a',buffering=1)
+    native_log.write(f'\nEngine pid={os.getpid()} run={os.getenv("FINTEL_RUN_ID","manual")}\n')
+    faulthandler.enable(file=native_log,all_threads=True)
+    import pyarrow as pa
+    pa.set_cpu_count(max(1,int(os.getenv('FINTEL_ARROW_CPU_THREADS','1'))))
+    pa.set_io_thread_count(max(1,int(os.getenv('ARROW_IO_THREADS','1'))))
     logging.getLogger('py4j').setLevel(logging.WARNING)
     def install_handlers():
         for sig in (signal.SIGTERM,signal.SIGINT)+((signal.SIGBREAK,) if hasattr(signal,'SIGBREAK') else ()):
             signal.signal(sig,lambda *_:stop.set())
     install_handlers()
     if stop.is_set(): return
-    s=session(); install_handlers()
+    try:
+        s=session(); install_handlers()
+    except Exception:
+        LOG.exception('Spark session initialization failed')
+        raise
     proc=getattr(s.sparkContext._gateway,'proc',None)
     listener=Progress(); s.streams.addListener(listener)
     queries=[]
@@ -25,10 +44,10 @@ def main():
         def run():
             try: fn(*args,stop)
             except Exception as exc:
-                LOG.exception('Hybrid worker failed')
+                LOG.exception('Hybrid worker failed: %s %s',fn.__name__,args)
                 errors.append(exc)
                 stop.set()
-        thread=threading.Thread(target=run,daemon=True)
+        thread=threading.Thread(target=run,name='fintel-'+fn.__name__+'-'+str(args[0] if args else ''),daemon=True)
         workers.append(thread)
         thread.start()
     try:
@@ -90,7 +109,7 @@ def main():
         if errors:
             raise RuntimeError('Hybrid worker failed') from errors[0]
     except Exception:
-        LOG.error('Engine failure; JVM process return code: %s',proc.poll() if proc is not None else 'unknown')
+        LOG.exception('PRIMARY ENGINE FAILURE; JVM process return code: %s',proc.poll() if proc is not None else 'unknown')
         raise
     finally:
         stop.set()
