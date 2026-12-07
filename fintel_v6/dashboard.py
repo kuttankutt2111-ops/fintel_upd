@@ -34,7 +34,17 @@ st.html("""<style>
 .fa table{width:100%;border-collapse:collapse;font-size:13px}
 .fa th{background:#F1F4F8;text-align:left;font-weight:500;color:#64748B;padding:7px 8px;border-bottom:1px solid #DCE2E9;position:sticky;top:0}
 .fa td{padding:7px 8px;border-bottom:1px solid #EEF2F6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
-.fa .scroll{overflow-x:auto;min-width:0;max-width:100%;padding-bottom:5px;max-height:none}.fa .scroll table{min-width:max-content}.fa .scroll .nr{max-width:100%;overflow-wrap:anywhere}.fa td:first-child{max-width:360px}.fa td a{white-space:normal;overflow-wrap:anywhere}.fa .nr .m{color:#475569}.fa .g2>.card{min-width:0;overflow:hidden}
+.fa .scroll{overflow-x:auto;min-width:0;max-width:100%;padding-bottom:5px;scrollbar-width:thin;scrollbar-color:#A9B8CA #F1F4F8}
+.fa .scroll.bounded{overflow-y:scroll;scrollbar-gutter:stable}
+.fa .scroll table{min-width:max-content}
+.fa .scroll .nr{max-width:100%;overflow-wrap:anywhere}
+.fa .market-panel .scroll table{min-width:0;table-layout:fixed}
+.fa .market-panel .scroll td,.fa .market-panel .scroll th{white-space:normal;overflow-wrap:anywhere}
+.st-key-market_overview_panel,.st-key-market_news_panel,.st-key-company_news_panel,.st-key-company_price_panel{min-width:0;scrollbar-width:thin;scrollbar-color:#A9B8CA #F1F4F8}
+.fa .flat-panel{border:0;padding:0;background:transparent}
+.fa .scroll::-webkit-scrollbar{width:9px;height:9px}
+.fa .scroll::-webkit-scrollbar-thumb{background:#A9B8CA;border-radius:5px}
+.fa .scroll::-webkit-scrollbar-track{background:#F1F4F8}.fa td:first-child{max-width:360px}.fa td a{white-space:normal;overflow-wrap:anywhere}.fa .nr .m{color:#475569}.fa .g2>.card{min-width:0;overflow:hidden}
 .fa .pos{color:#16805D}.fa .neg{color:#C44444}.fa .neu{color:#A47725}
 .fa .nr{padding:8px 0;border-bottom:1px solid #E4E9EF}.fa .nr:last-child{border:none}
 .fa .nh{font-size:14px;font-weight:500;line-height:1.4;margin:3px 0}
@@ -136,11 +146,14 @@ def html(content):
     st.html('<div class="fa">'+content+'</div>')
 def cards(items,equal=False):
     return '<div class="g4'+(' g2equal' if equal else '')+'">'+''.join(f'<div class="card"><div class="m">{h(label)}</div><div class="v {color}">{h(value)}</div></div>' for label,value,color in items)+'</div>'
-def gridtable(title,headers,rows,height=420):
+def gridtable(title,headers,rows,height=420,flat=False,market=False):
     head=''.join('<th>'+h(x)+'</th>' for x in headers)
     body=''.join('<tr>'+''.join(f'<td class="{color}">{value}</td>' for value,color in row)+'</tr>' for row in rows)
     if not body: body=f'<tr><td colspan="{len(headers)}">No records available yet.</td></tr>'
-    return f'<div class="card"><div class="ttl">{h(title)}</div><div class="scroll"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div></div>'
+    cls='card'+(' flat-panel' if flat else '')+(' market-panel' if market else '')
+    scroll='scroll bounded' if height is not None else 'scroll'
+    limit=f' style="max-height:{int(height)}px"' if height is not None else ''
+    return f'<div class="{cls}"><div class="ttl">{h(title)}</div><div class="{scroll}"{limit}><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div></div>'
 def cell(v): return (h(v),'')
 def num(v,kind=''): return (h(number(v,kind)),signed(v) if kind=='pct' and v is not None else '')
 def fetched_news(sym=None):
@@ -157,7 +170,7 @@ def fetched_news(sym=None):
           coalesce(discovered_at,fetched_at) DESC,published_at DESC,article_id LIMIT 100""",
         (sym,sym,NON_NEWS_PATTERN,recent_limit(now())))
 
-def news_panel(rows,title='Latest market news'):
+def news_panel(rows,title='Latest market news',flat=False):
     body=''
     for n in rows:
         label=n.get('sentiment')
@@ -166,7 +179,7 @@ def news_panel(rows,title='Latest market news'):
         old=n.get('published_at') is not None and (now()-n['published_at']).total_seconds()>recent_limit(now())*3600
         history=' · Earlier news' if old else ''
         body+=f'<div class="nr"><div class="m">{h(n.get("symbol"))} · {h(n.get("publisher"))}{history}</div><div class="nh">{link(n)}</div>{outcome}<div class="m">Published {fmt(n.get("published_at"))}<br>Fetched {fmt(n.get("fetched_time"))}</div></div>'
-    return '<div class="card"><div class="ttl">'+h(title)+'</div><div class="scroll">'+(body or 'No classified news available yet.')+'</div></div>'
+    return '<div class="card'+(' flat-panel' if flat else '')+'"><div class="ttl">'+h(title)+'</div><div>'+ (body or 'No classified news available yet.')+'</div></div>'
 def status():
     runs=cached("SELECT status FROM pipeline_runs ORDER BY started_at DESC LIMIT 1")
     state=runs[0]['status'] if runs else 'NOT STARTED'
@@ -277,11 +290,15 @@ def market():
     alert_rows=[[cell(r['symbol']),num(r['change_pct'],'pct'),num(r['last_price'],'price'),(link(r),''),cell(r['sentiment'])] for r in alerts]
     html(status()+cards([('Tracked securities',len(rows),''),('Positive sentiment',sum(r['sentiment']=='positive' for r in rows),'pos'),
        ('Negative sentiment',sum(r['sentiment']=='negative' for r in rows),'neg'),('Neutral sentiment',sum(r['sentiment']=='neutral' for r in rows),'neu')]))
-    left,right=st.columns([7,3],gap='small')
+    # Stable native scroll containers: equal width and height, independent
+    # of the number of articles or securities. No pagination.
+    left,right=st.columns(2,gap='small')
     with left:
-        html(gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score'],overview_rows))
+        with st.container(height=460,border=True,key='market_overview_panel'):
+            html(gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score'],overview_rows,height=None,flat=True,market=True))
     with right:
-        html(news_panel(news))
+        with st.container(height=460,border=True,key='market_news_panel'):
+            html(news_panel(news,flat=True))
     html(gridtable('Movement alerts (≥0.1%)',['Ticker','Move %','Price','Related news','Sentiment'],alert_rows))
 def analytics(hours, follow=True):
     keepalive()
@@ -465,14 +482,15 @@ def analytics(hours, follow=True):
                 fig.update_layout(yaxis_range=[low,high])
     left,right=st.columns([7,3],gap='small')
     with left:
-        with st.container(border=True):
+        with st.container(height=500,border=True,key='company_price_panel'):
             st.markdown('**'+symbol+' · Price movement & news events**')
             if not series.empty or not stock.empty or visible_news:
                 st.plotly_chart(fig,width='stretch',key='price-news',
                     config={'scrollZoom':False,'displaylogo':False,'doubleClick':False if follow else 'reset','displayModeBar':not follow})
             else: html(waiting('Waiting for the first processed stock observation'))
     with right:
-        html(news_panel(feed,'Latest market news · '+symbol))
+        with st.container(height=500,border=True,key='company_news_panel'):
+            html(news_panel(feed,'Latest market news · '+symbol,flat=True))
     search_mark('price_chart',not series.empty and (now()-series.event_time.max()).total_seconds()<=30)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
