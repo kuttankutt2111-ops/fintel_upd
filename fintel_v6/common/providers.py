@@ -75,14 +75,18 @@ def live_quote(row):
     raise RuntimeError('; '.join(errors))
 class Simulator:
     def __init__(self,ref,seed):
-        self.price=valid_price(ref['close'])
+        self.price=valid_price(ref.get('resume_price') or ref['open'])
+        self.first=True
         self.rng=random.Random(seed)
         self.sigma=float(os.getenv('SIM_VOLATILITY','.35'))
         self.drift=max(-.3,min(.3,math.log(ref['close']/ref['open'])))
     def next(self,symbol,run,seq,t):
         # dt in trading years, 0.1 s. Optional accelerated demo volatility.
         dt=.1/(252*375*60)
-        self.price*=math.exp((self.drift-.5*self.sigma**2)*dt+self.sigma*math.sqrt(dt)*self.rng.gauss(0,1))
+        if self.first:
+            self.first=False  # first actual emitted observation is the starting price
+        else:
+            self.price*=math.exp((self.drift-.5*self.sigma**2)*dt+self.sigma*math.sqrt(dt)*self.rng.gauss(0,1))
         return dict(kind='stock',symbol=symbol,event_id=stable(run,symbol,seq),price=round(self.price,4),
             volume=self.rng.randint(1,1000),volume_kind='trade',event_time=t.isoformat(),fetched_at=t.isoformat(),
             source='GBM simulated',timestamp_quality='simulated',mode='sim',control=False)
