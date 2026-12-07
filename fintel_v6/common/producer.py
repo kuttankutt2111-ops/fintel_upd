@@ -21,7 +21,11 @@ def status(symbol,kind,state,detail=''):
 def fetch_stock(row):
     if LIVE:
         return live_quote(row)
-    return reference(row['symbol'])
+    ref=dict(reference(row['symbol']))
+    # Resume from the last persisted simulated observation, not a new open on every restart.
+    saved=query("SELECT price FROM latest_market WHERE symbol=%s AND mode='sim'",(row['symbol'],))
+    if saved: ref['resume_price']=saved[0]['price']
+    return ref
 def run(kind,stop):
     out=Outbox(kind); preview=Preview(kind,stop); sender=threading.Thread(target=out.send_loop,args=(stop,),daemon=True); sender.start()
     topic=STOCK_TOPIC if kind=='stock' else NEWS_TOPIC
@@ -190,7 +194,7 @@ def run(kind,stop):
                     elif symbol not in cache:
                         with cache_lock:
                             if symbol in active_symbols: cache[symbol]=Simulator(result,int(stable(run_id,symbol)[:12],16))
-                        status(symbol,kind,'SIMULATING','previous close='+str(result['close']))
+                        status(symbol,kind,'SIMULATING','start='+str(result.get('resume_price') or result['open']))
                         record('provider_stock','provider-stock-'+symbol,int(time.time()*1000),started,perf,input_count=1,output_count=1,source='previous-session OHLC')
                 except Exception as exc:
                     status(symbol,kind,'UNAVAILABLE',type(exc).__name__)
