@@ -17,6 +17,13 @@ def source_policy(source_url,article_url,publisher):
     if re.search(r'\b(facebook|instagram|reddit|quora|tiktok|twitter|youtube)\b',publisher,re.I): return 'blocked'
     if any(matches_domain(h,TRUSTED) for h in hosts): return 'trusted'
     return 'unverified'
+# Shared by Silver discovery and the dashboard. Avoid generic instrument
+# landing pages without excluding genuine results, deals or regulatory news.
+NON_NEWS_PATTERN = r'(seasonal returns chart|stock price forecast|stock forecast|forecast & analyst predictions|stock price prediction|share price prediction|historical price data|historical prices|technical indicators chart|should you buy[^?]*[?]|share price today *[-–—]|stock price today *[-–—]|share price live *[-–—]|stock quote *[-–—])'
+
+def newsworthy(headline):
+    return bool(clean(headline)) and not re.search(NON_NEWS_PATTERN,clean(headline),re.I)
+
 def clean(text):
     return ' '.join(html.unescape(re.sub(r'<[^>]*>',' ',str(text or ''))).split())
 def short_name(name):
@@ -28,7 +35,7 @@ def search_phrase(name, symbol):
     short = short_name(full) or symbol
     # A one-word company name is often also a person's name.
     name = full if len(normalized(short).split()) == 1 else short
-    return f'"{name}" when:7d'
+    return f'"{name}" when:3d'
 
 
 def fetch_query(symbol, phrase):
@@ -55,14 +62,14 @@ def fetch_query(symbol, phrase):
 def fetch(row, urgent=False, on_entries=None):
     symbol = row['symbol']
     company = search_phrase(row['name'], symbol)
-    if not urgent or company == f'"{symbol}" when:7d':
+    if not urgent or company == f'"{symbol}" when:3d':
         entries = fetch_query(symbol, company)
         if on_entries is not None:
             on_entries(entries)
         return entries
     with ThreadPoolExecutor(max_workers=2) as pool:
         requests_by_query = [pool.submit(fetch_query, symbol, phrase)
-                             for phrase in (company, f'"{symbol}" shares when:7d')]
+                             for phrase in (company, f'"{symbol}" shares when:3d')]
         results = {}
         failures = []
         for request in as_completed(requests_by_query):
@@ -77,10 +84,11 @@ def fetch(row, urgent=False, on_entries=None):
         if len(failures) == len(requests_by_query):
             raise failures[0]
         entries = [entry for request in requests_by_query for entry in results.get(request, ())]
-    if not entries:
-        entries = fetch_query(symbol, company.replace('when:7d','when:30d'))
+    if not any(e.get('published_at') and discovery_status(e,row.get('aliases') or [row['name'],symbol]) for e in entries):
+        fallback = fetch_query(symbol, company.replace('when:3d','when:7d'))
         if on_entries is not None:
-            on_entries(entries)
+            on_entries(fallback)
+        entries.extend(fallback)
     return entries
 
 def normalized(text):
@@ -115,6 +123,6 @@ def discovery_status(event,aliases):
         policy=source_policy(event.get('publisher_url',''),event.get('url',''),event.get('publisher') or '')
         if policy=='blocked': return None
         if re.search(r'\bshare price\s*[-–—]\s*(?:upstox|groww|moneycontrol)\s*$',clean(event.get('headline')),re.I): return None
-        if not relevant(clean(event.get('headline')),aliases): return None
+        if not newsworthy(event.get('headline')) or not relevant(clean(event.get('headline')),aliases): return None
         return 'TRUSTED_PENDING' if policy=='trusted' else 'UNVERIFIED_SOURCE'
     except (ValueError,TypeError,KeyError,AttributeError): return None
