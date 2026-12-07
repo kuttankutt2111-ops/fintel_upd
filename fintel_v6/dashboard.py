@@ -108,7 +108,7 @@ def search_status():
     price_status='Price ready' if fresh else 'Waiting for processed price'
     news_status='Classified news ready' if r['classified'] else 'Fetched news available · not yet classified' if r['fetched'] else 'Fetching news'
     message=symbol+' · '+price_status+' · '+news_status
-    if not fresh or not (r['fetched'] or r['classified']):
+    if not fresh or not r['classified']:
         html(waiting(message+f' · {elapsed:.1f}s') if elapsed<30 else '<div class="cap">'+h(message+' · delayed; processing continues')+'</div>')
     else:
         html('<div class="cap">'+h(message)+'</div>')
@@ -245,7 +245,7 @@ def market():
        ('Negative sentiment',sum(r['sentiment']=='negative' for r in rows),'neg'),('Neutral sentiment',sum(r['sentiment']=='neutral' for r in rows),'neu')])+
 
        '<div class="g2">'+overview+news_panel(news)+'</div>'+alert_table)
-def analytics(hours, follow=True, event_mode='Published'):
+def analytics(hours, follow=True, event_mode='Fetched'):
     keepalive()
     latest=cached("""SELECT m.price,m.event_time,m.processed_at,g.window_end,g.close,g.win_pct
         FROM (SELECT %s::text AS symbol) s LEFT JOIN latest_market m USING(symbol)
@@ -271,7 +271,7 @@ def analytics(hours, follow=True, event_mode='Published'):
     live=frame(cached("""SELECT last_event_time AS event_time,close AS price FROM market_bars
       WHERE symbol=%s AND last_event_time>=%s ORDER BY last_event_time DESC LIMIT 10100""",(symbol,cutoff.to_pydatetime() if hasattr(cutoff,'to_pydatetime') else cutoff)))
     articles=cached("""SELECT n.headline,n.url,n.sentiment,n.score,n.published_at,n.available_at,n.timestamp_source,
-      n.silver_projected_at,
+      n.silver_projected_at,n.fetched_at,
       p.price AS ref_price,p.event_time AS ref_time,
       100*(p5.price/nullif(p.price,0)-1) AS ret5,
       gw.window_start AS gold_window_start,gw.window_end AS gold_window_end,gw.integrated AS gold_integrated
@@ -333,7 +333,7 @@ def analytics(hours, follow=True, event_mode='Published'):
         fig.add_trace(go.Scatter(x=[clock(t) for t in stock.event_time],y=stock.price,mode='markers',
             name='Finalized Gold close',marker=dict(symbol='diamond-open',color='#334155',size=8,line=dict(width=1.6)),
             hovertemplate='5m Gold close ₹%{y:,.2f}<br>Window end %{x|%H:%M:%S} IST<extra></extra>'))
-    event_field='published_at' if event_mode=='Published' else 'silver_projected_at'
+    event_field={'Published':'published_at','Fetched':'fetched_at','Silver projected':'silver_projected_at'}[event_mode]
     visible_news=[]
     for r in articles:
         r['marker_price']=None
@@ -349,12 +349,12 @@ def analytics(hours, follow=True, event_mode='Published'):
     for label,color in [('positive','#16805D'),('negative','#C44444'),('neutral','#A47725')]:
         matches=[r for r in visible_news if r['sentiment']==label]
         if not matches: continue
-        custom=[[r['score'],fmt(r['published_at']),fmt(r['silver_projected_at'])] for r in matches]
+        custom=[[r['score'],fmt(r['published_at']),fmt(r['silver_projected_at']),fmt(r['fetched_at'])] for r in matches]
         fig.add_trace(go.Scatter(x=[clock(r[event_field]) for r in matches],y=[.5]*len(matches),
             yaxis='y2',mode='markers',name=label.title()+' news',
             marker=dict(color=color,size=10,symbol='circle',line=dict(color='white',width=1)),
             text=[h(r['headline']) for r in matches],customdata=custom,
-            hovertemplate='%{text}<br>Published %{customdata[1]}<br>Classified %{customdata[2]}<br>Score %{customdata[0]:.3f}<extra>News event</extra>'))
+            hovertemplate='%{text}<br>Published %{customdata[1]}<br>Fetched %{customdata[3]}<br>Classified %{customdata[2]}<br>Score %{customdata[0]:.3f}<extra>News event</extra>'))
         matched=[r for r in matches if r['marker_price'] is not None]
         if matched:
             fig.add_trace(go.Scatter(x=[clock(r[event_field]) for r in matched],y=[r['marker_price'] for r in matched],
@@ -373,7 +373,7 @@ def analytics(hours, follow=True, event_mode='Published'):
         yaxis=dict(domain=[.17,1],title='Price (₹)',tickformat=',.2f',gridcolor='#E8EDF3',fixedrange=follow,zeroline=False),
         yaxis2=dict(domain=[0,.10],range=[0,1],showticklabels=False,showgrid=False,zeroline=False,
             title='News',fixedrange=True,anchor='x'),
-        xaxis=dict(title='Time (IST)',tickformat='%H:%M:%S',showgrid=False,showspikes=True,
+        xaxis=dict(anchor='y2',title='Time (IST)',tickformat='%H:%M:%S',showgrid=False,showspikes=True,
             spikemode='across',spikedash='dot',fixedrange=follow),
         dragmode=False if follow else 'pan',uirevision=revision)
     if follow:
@@ -399,9 +399,10 @@ def analytics(hours, follow=True, event_mode='Published'):
                 st.plotly_chart(fig,width='stretch',key='price-news',
                     config={'scrollZoom':False,'displaylogo':False,'doubleClick':False if follow else 'reset','displayModeBar':not follow})
             else: html(waiting('Waiting for the first processed stock observation'))
-            st.caption('Blue = processed price · Diamonds = finalized Gold closes · Coloured dots = classified news · Grey dots = fetched news · Dotted gaps are unobserved.')
+            st.caption('Blue = processed price · Diamonds = finalized Gold closes · Coloured dots = classified news · Grey dots = unclassified fetched news · Dotted gaps are unobserved.')
             if not series.empty:
                 st.caption('Latest observation: '+fmt(series.event_time.max()))
+            st.caption('News axis: '+event_mode+' time (IST). News arrival is not evidence of a price reaction.')
             st.caption(f'{len(visible_news)} classified news events in view · {len(pending) if event_mode!="Published" else 0} unclassified fetched events')
     with right:
         html(news_panel(feed,'Latest fetched news · '+symbol))
@@ -493,7 +494,7 @@ if page=='Analytics':
     with right:
         choice=st.segmented_control('Range',['15M','30M','1H','1D','1W'],default='30M')
         follow=st.toggle('Follow latest · fixed axes',value=True)
-        event_mode=st.radio('News event time',['Published','Silver projected'],index=1,horizontal=True)
+        event_mode=st.radio('News event time',['Fetched','Published','Silver projected'],index=0,horizontal=True)
     if symbol:
         @st.fragment(run_every=interval)
         def analytics_panel():
