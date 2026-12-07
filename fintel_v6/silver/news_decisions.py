@@ -10,7 +10,7 @@ from datetime import timedelta
 from psycopg.types.json import Jsonb
 
 from ..common.db import connect
-from ..common.news import clean, relevant, discovery_status, host
+from ..common.news import clean, relevant, discovery_status, host, newsworthy
 from ..common.publisher import approved, category
 from ..common.settings import now, parse_time, flag
 from .index import SemanticIndex
@@ -28,6 +28,8 @@ def validate(event, aliases):
                     control=True, outcome='CLOCK')
     if not all(row.get(key) for key in ('article_id', 'symbol', 'headline', 'url')):
         raise ValueError('missing article fields')
+    if not newsworthy(row['headline']):
+        raise ValueError('generic quote/forecast page')
     if event.get('delivery_variant') != 'publisher_verified':
         # Previously retained raw RSS deliveries may predate the direct mode.
         # Revalidate the original source, relevance and chronology; never promote
