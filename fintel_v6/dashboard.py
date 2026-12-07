@@ -160,7 +160,13 @@ def news_panel(rows,title='Latest market news'):
         body+=f'<div class="nr"><div class="m">{h(n.get("symbol"))} · {h(n.get("publisher"))}</div><div class="nh">{link(n)}</div>{outcome}<div class="m">{fmt(n.get("published_at"))}</div></div>'
     return '<div class="card"><div class="ttl">'+h(title)+'</div><div class="scroll">'+(body or 'No classified news available yet.')+'</div></div>'
 def status():
-    return '<div class="status cap"><span></span><span>Updated '+fmt(now())+'</span></div>'
+    runs=cached("SELECT status FROM pipeline_runs ORDER BY started_at DESC LIMIT 1")
+    state=runs[0]['status'] if runs else 'NOT STARTED'
+    warning=''
+    if state!='RUNNING':
+        label='Pipeline recovering · displayed values may be stale' if state=='RECOVERING' else 'Pipeline '+state.lower()+' · last available data'
+        warning='<div class="neg" role="status">'+h(label)+'</div>'
+    return warning+'<div class="status cap"><span></span><span>Updated '+fmt(now())+'</span></div>'
 def freshness(at):
     if at is None: return 'Waiting for processed prices'
     age=max(0,(now()-at).total_seconds())
@@ -422,7 +428,8 @@ def analytics(hours, follow=True):
     fig.update_layout(xaxis_range=[clock(view_start),clock(anchor)])
     if follow:
         if not series.empty or not stock.empty:
-            values=pd.concat([series.price,stock.price],ignore_index=True).dropna().astype(float)
+            parts=[p for p in (series.price,stock.price) if not p.empty]
+            values=pd.concat(parts,ignore_index=True).dropna().astype(float) if parts else pd.Series(dtype=float)
             if not values.empty:
                 lo,hi=float(values.min()),float(values.max())
                 pad=max((hi-lo)*.18,abs(hi)*.001,.01)
