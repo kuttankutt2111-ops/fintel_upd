@@ -170,14 +170,52 @@ def waiting(message):
     return '<div class="cap"><span class="loading" role="status" aria-label="Loading"></span>'+h(message)+'</div>'
 
 def integrated_window_rows(sym):
-    # Preserve every finalized stock window, including those without eligible news.
-    # Sentiment comes only from the actual matching Gold join, not the latest article.
-    return cached("""SELECT g.symbol,g.window_start,g.window_end,g.open,g.high,g.low,g.close,
-        g.tick_count,100*(g.close/nullif(g.open,0)-1) AS change_pct,
-        j.news_count,j.avg_sentiment
-        FROM gold_stock g LEFT JOIN gold_join j
-          ON j.symbol=g.symbol AND j.window_start=g.window_start AND j.window_end=g.window_end
-        WHERE g.symbol=%s ORDER BY g.window_end DESC LIMIT 50""",(sym,))
+    # Finalized Spark Gold takes precedence. Until the watermark passes,
+    # show recent Silver-derived minute-bar aggregates explicitly as provisional.
+    # No writes to Gold, no artificial timestamps and no carry-forward sentiment.
+    return cached("""WITH params AS (
+        SELECT %s::text AS symbol,now() AS as_of
+    ), bounds AS (
+        SELECT p.symbol,p.as_of,w.window_end,w.window_end-interval '5 minutes' AS window_start
+        FROM params p CROSS JOIN LATERAL generate_series(
+            date_trunc('minute',p.as_of)-interval '14 minutes',
+            date_trunc('minute',p.as_of)+interval '1 minute',interval '1 minute') AS w(window_end)
+    ), provisional AS (
+        SELECT w.symbol,w.window_start,w.window_end,b.open,b.high,b.low,b.close,b.tick_count,
+            100*(b.close/nullif(b.open,0)-1) AS change_pct,n.news_count,n.avg_sentiment,
+            CASE WHEN w.window_end>w.as_of THEN 'In progress' ELSE 'Provisional' END AS state
+        FROM bounds w
+        CROSS JOIN LATERAL (
+            SELECT (array_agg(open ORDER BY bar_start))[1] AS open,max(high) AS high,min(low) AS low,
+                (array_agg(close ORDER BY bar_start DESC))[1] AS close,sum(tick_count)::bigint AS tick_count
+            FROM market_bars b WHERE b.symbol=w.symbol
+              AND b.bar_start>=w.window_start AND b.bar_start<w.window_end
+              AND b.last_event_time<=w.as_of
+        ) b
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS news_count,avg(n.score) AS avg_sentiment
+            FROM classified_news n WHERE n.symbol=w.symbol
+              AND n.silver_projected_at IS NOT NULL AND n.silver_projected_at<=w.as_of
+              AND n.published_at>=w.window_start AND n.published_at<w.window_end
+              AND n.published_at<=w.as_of AND n.available_at<=w.as_of
+              AND n.processed_at<=w.as_of
+              AND coalesce(n.verified_at,n.discovered_at)<=w.as_of
+              AND coalesce(n.verified_at,n.discovered_at)<=n.published_at+interval '10 minutes'
+              AND n.timestamp_source IN ('RSS_REPORTED','PUBLISHER_VERIFIED')
+        ) n
+        WHERE b.tick_count>0 AND NOT EXISTS (
+            SELECT 1 FROM gold_stock g WHERE g.symbol=w.symbol AND g.window_start=w.window_start
+        )
+    ), finalized AS (
+        SELECT g.symbol,g.window_start,g.window_end,g.open,g.high,g.low,g.close,g.tick_count,
+            100*(g.close/nullif(g.open,0)-1) AS change_pct,j.news_count,j.avg_sentiment,
+            'Finalized' AS state
+        FROM gold_stock g JOIN params p ON p.symbol=g.symbol
+        LEFT JOIN gold_join j ON j.symbol=g.symbol AND j.window_start=g.window_start AND j.window_end=g.window_end
+        ORDER BY g.window_end DESC LIMIT 50
+    )
+    SELECT * FROM (SELECT * FROM finalized UNION ALL SELECT * FROM provisional) q
+    ORDER BY window_end DESC LIMIT 50""",(sym,))
 
 def integrated_window_table(rows):
     def sentiment_cell(score):
@@ -185,11 +223,11 @@ def integrated_window_table(rows):
         label='positive' if score>0 else 'negative' if score<0 else 'neutral'
         return (h(label.title()),sentiment(label))
     return gridtable('Integrated stock & news windows',
-        ['Ticker','Window start (IST)','Window end (IST)','Open','High','Low','Close','Ticks','Return','News count','Sentiment','Score'],
+        ['Ticker','Window start (IST)','Window end (IST)','Open','High','Low','Close','Ticks','Return','News count','Sentiment','Score','Status'],
         [[cell(r['symbol']),cell(fmt(r['window_start'])),cell(fmt(r['window_end'])),
           num(r['open'],'price'),num(r['high'],'price'),num(r['low'],'price'),num(r['close'],'price'),
           cell(r['tick_count']),num(r['change_pct'],'pct'),cell(r['news_count']),
-          sentiment_cell(r['avg_sentiment']),num(r['avg_sentiment'],'score')] for r in rows],300)
+          sentiment_cell(r['avg_sentiment']),num(r['avg_sentiment'],'score'),cell(r['state'])] for r in rows],300)
 
 def latest_news(sym=None):
     return cached("""SELECT symbol,headline,publisher,url,published_at,available_at,sentiment,score,timestamp_source,silver_projected_at
@@ -236,10 +274,15 @@ def analytics(hours, follow=True):
     feed=fetched_news(symbol)
     news=feed
     article=news[0] if news else {}
+    windows=integrated_window_rows(symbol)
+    # Show the newest observed window, not a stale finalized window alone.
+    current_window=windows[0] if windows else {}
+    window_change=current_window.get('change_pct')
+    window_label='5m change' if current_window.get('state')=='Finalized' else '5m change (provisional)'
     search_mark('processed_price',latest['event_time'] is not None and (now()-latest['event_time']).total_seconds()<=30)
     search_mark('committed_news',bool(news))
     html(status()+cards([('Latest processed price',('₹'+number(latest['price'],'price')) if latest['price'] is not None else '—',''),
-       ('5m window change',number(latest['win_pct'],'pct'),signed(latest['win_pct'])),
+       (window_label,number(window_change,'pct'),signed(window_change)),
        ('Latest news sentiment',str(article.get('sentiment') or '—').title(),sentiment(article.get('sentiment'))),
        ('FinBERT score',number(article.get('score'),'score'),'')])+
        ('<div class="cap">Price updates delayed · Last update: '+fmt(latest['event_time'])+'</div>' if latest['event_time'] and (now()-latest['event_time']).total_seconds()>30 else ''))
@@ -288,28 +331,27 @@ def analytics(hours, follow=True):
         live=live[live.event_time<samples.event_time.min()]
     last=frame([{'event_time':latest['event_time'],'price':latest['price']}]) if latest['event_time'] and latest['price'] is not None else pd.DataFrame()
     series=clean_series(pd.concat([live,samples,last],ignore_index=True))
-    # Downsample for rendering only: retain actual observed prices, not synthetic averages.
-    # A short live view uses 5-second closes; longer views use wider intervals.
+    # Preserve genuine gaps before thinning. A long selected range must not
+    # manufacture gaps merely because rendered samples are farther apart.
+    raw_series=series.copy()
+    series['_segment']=series.event_time.diff().dt.total_seconds().gt(120).cumsum() if not series.empty else []
     if len(series)>2:
         span=(series.event_time.max()-series.event_time.min()).total_seconds()
         step=max(5,int(__import__('math').ceil(span/180/5))*5)
-        last_point=series.tail(1)
-        series=(series.assign(_bucket=series.event_time.dt.floor(f'{step}s'))
-                .drop_duplicates('_bucket',keep='last').drop(columns='_bucket'))
-        series=clean_series(pd.concat([series,last_point],ignore_index=True))
+        bucketed=series.assign(_bucket=series.event_time.dt.floor(f'{step}s'))
+        sampled=bucketed.drop_duplicates(['_segment','_bucket'],keep='last').drop(columns='_bucket')
+        series=clean_series(pd.concat([sampled,series.drop_duplicates('_segment',keep='first'),series.tail(1)],ignore_index=True))
     fig=go.Figure()
     view_start=cutoff
-    if follow and not series.empty:
-        view_start=max(cutoff,min(series.event_time.min()-pd.Timedelta(seconds=10),anchor-pd.Timedelta(minutes=2)))
     def clock(t): return pd.Timestamp(t).tz_convert(IST).tz_localize(None)
     if not series.empty:
         x=[];y=[];gx=[];gy=[];prior=None
-        for row in series.itertuples():
+        for row in series.rename(columns={'_segment':'segment_id'}).itertuples():
             at=clock(row.event_time)
-            if prior is not None and (at-prior[0]).total_seconds()>120:
+            if prior is not None and row.segment_id!=prior[2]:
                 x.append(None);y.append(None)
                 gx.extend([prior[0],at,None]);gy.extend([prior[1],row.price,None])
-            x.append(at);y.append(row.price);prior=(at,row.price)
+            x.append(at);y.append(row.price);prior=(at,row.price,row.segment_id)
         fig.add_trace(go.Scatter(x=x,y=y,mode='lines+markers' if len(series)<=2 else 'lines',
             name='Processed price',line=dict(color='#2563A6',width=2.4,shape='linear'),
             marker=dict(size=5,color='#2563A6'),connectgaps=False,
@@ -345,8 +387,8 @@ def analytics(hours, follow=True):
         r['group_count']=len(items)
         r['marker_price']=None
         at=pd.Timestamp(r['fetched_at'])
-        if not series.empty:
-            before=series[series.event_time<=at]
+        if not raw_series.empty:
+            before=raw_series[raw_series.event_time<=at]
             if not before.empty:
                 p=before.iloc[-1]
                 if (at-p.event_time).total_seconds()<=15:
@@ -374,11 +416,11 @@ def analytics(hours, follow=True):
         yaxis=dict(domain=[.16,1] if rail else [0,1],title='Price (₹)',tickformat=',.2f',gridcolor='#E8EDF3',fixedrange=follow,zeroline=False),
         yaxis2=dict(domain=[0,.10],range=[0,1],showticklabels=False,showgrid=False,zeroline=False,
             title='News',fixedrange=True,anchor='x',visible=rail),
-        xaxis=dict(anchor='y2' if rail else 'y',title='Time (IST)',tickformat='%H:%M:%S',showgrid=False,showspikes=True,
+        xaxis=dict(anchor='y2' if rail else 'y',title='Time (IST)',tickformat='%d %b %H:%M' if hours>=24 else '%H:%M',showgrid=False,showspikes=True,
             spikemode='across',spikedash='dot',fixedrange=follow),
         dragmode=False if follow else 'pan',uirevision=revision)
+    fig.update_layout(xaxis_range=[clock(view_start),clock(anchor)])
     if follow:
-        fig.update_layout(xaxis_range=[clock(view_start),clock(anchor+pd.Timedelta(seconds=3))])
         if not series.empty or not stock.empty:
             values=pd.concat([series.price,stock.price],ignore_index=True).dropna().astype(float)
             if not values.empty:
@@ -400,19 +442,17 @@ def analytics(hours, follow=True):
                 st.plotly_chart(fig,width='stretch',key='price-news',
                     config={'scrollZoom':False,'displaylogo':False,'doubleClick':False if follow else 'reset','displayModeBar':not follow})
             else: html(waiting('Waiting for the first processed stock observation'))
-            if visible_news:
-                st.caption('News dots show the latest classified headline per minute, by fetch time.')
     with right:
         html(news_panel(feed,'Latest market news · '+symbol))
     search_mark('price_chart',not series.empty and (now()-series.event_time.max()).total_seconds()<=30)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
-    html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m return','Window (IST)','Published (IST)'],
-        [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),num(r['ref_price'],'price'),
+    html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','5m return','Window (IST)','Published (IST)'],
+        [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),
           num(r['ret5'],'pct'),cell((fmt(r['gold_window_start'])+' – '+r['gold_window_end'].astimezone(IST).strftime('%H:%M:%S')+(' · Joined window' if r['gold_integrated'] else ' · Stock only')) if r['gold_window_end'] else '—'),cell(fmt(r['published_at']))] for r in articles[:30]],300)+
         '')
-    with st.expander('Integrated 5-minute windows'):
-        html(integrated_window_table(integrated_window_rows(symbol)))
+    with st.expander('Integrated 5-minute windows',expanded=True):
+        html(integrated_window_table(windows))
     search_report()
 @st.cache_data(ttl=10,show_spinner=False,max_entries=8)
 def cached_summary(rid): return summarize(rid)
@@ -482,7 +522,7 @@ if page=='Analytics':
                 st.session_state.search_measure=dict(symbol=symbol,started=started,perf=perf,marks={},reported=False)
                 st.session_state.last_renew=time.monotonic()
     with right:
-        choice=st.segmented_control('Range',['15M','30M','1H','1D','1W'],default='30M')
+        choice=st.segmented_control('Range',['15M','30M','1H','1D','1W'],default='15M',key='analytics_range')
         follow=st.toggle('Follow latest',value=True)
     if symbol:
         @st.fragment(run_every=interval)
