@@ -98,20 +98,18 @@ def search_report():
 
 def search_status():
     r=cached("""SELECT m.event_time,ps.status,
-        EXISTS(SELECT 1 FROM preview_news p WHERE p.symbol=s.symbol) AS fetched,
         EXISTS(SELECT 1 FROM classified_news n WHERE n.symbol=s.symbol AND n.silver_projected_at IS NOT NULL) AS classified
         FROM (SELECT %s::text AS symbol) s LEFT JOIN latest_market m USING(symbol)
         LEFT JOIN provider_status ps ON ps.symbol=s.symbol AND ps.kind='news'""",(symbol,))[0]
     fresh=r['event_time'] is not None and (now()-r['event_time']).total_seconds()<=30
     state=st.session_state.get('search_measure') or {}
     elapsed=max(0,time.perf_counter()-state.get('perf',time.perf_counter()))
-    price_status='Price ready' if fresh else 'Waiting for processed price'
-    news_status='Classified news ready' if r['classified'] else 'Fetched news available · not yet classified' if r['fetched'] else 'Fetching news'
-    message=symbol+' · '+price_status+' · '+news_status
     if not fresh or not r['classified']:
-        html(waiting(message+f' · {elapsed:.1f}s') if elapsed<30 else '<div class="cap">'+h(message+' · delayed; processing continues')+'</div>')
-    else:
-        html('<div class="cap">'+h(message)+'</div>')
+        message='Loading '+symbol+' market data…' if not fresh else 'Loading '+symbol+' news…'
+        if elapsed<30:
+            html(waiting(message))
+        else:
+            html('<div class="cap">'+h('Price updates delayed' if not fresh else 'No classified news available yet')+'</div>')
 
 def keepalive():
     if time.monotonic()-st.session_state.get('last_renew',-1e9)>120:
@@ -145,34 +143,24 @@ def gridtable(title,headers,rows,height=420):
 def cell(v): return (h(v),'')
 def num(v,kind=''): return (h(number(v,kind)),signed(v) if kind=='pct' and v is not None else '')
 def fetched_news(sym=None):
-    # First discovery for unclassified RSS; fetched_at for committed articles.
-    # Never label a raw preview as a FinBERT classification.
-    return cached("""WITH feed AS (
-        SELECT article_id,symbol,headline,publisher,url,published_at,
-               fetched_at AS fetched_time,available_at,sentiment,score,timestamp_source,
-               silver_projected_at,TRUE AS classified
+    # Market UI displays committed classifications, ordered by genuine fetch time.
+    return cached("""SELECT article_id,symbol,headline,publisher,url,published_at,
+               fetched_at AS fetched_time,available_at,sentiment,score,
+               silver_projected_at
         FROM classified_news WHERE silver_projected_at IS NOT NULL
           AND (%s::text IS NULL OR symbol=%s)
-        UNION ALL
-        SELECT p.article_id,p.symbol,p.headline,p.publisher,p.url,p.published_at,
-               p.discovered_at,NULL,NULL,NULL,p.source_status,NULL,FALSE
-        FROM preview_news p
-        WHERE (%s::text IS NULL OR p.symbol=%s)
-          AND NOT EXISTS (SELECT 1 FROM classified_news n
-              WHERE n.article_id=p.article_id AND n.symbol=p.symbol
-                AND n.silver_projected_at IS NOT NULL)
-    ) SELECT * FROM feed ORDER BY fetched_time DESC,symbol,article_id LIMIT 30""",(sym,sym,sym,sym))
+        ORDER BY fetched_at DESC,silver_projected_at DESC,article_id LIMIT 30""",(sym,sym))
 
-def news_panel(rows,title='Latest fetched news'):
+def news_panel(rows,title='Latest market news'):
     body=''
     for n in rows:
         label=n.get('sentiment')
-        outcome=(f'<span class="{sentiment(label)}">● {h(label.title())} | {number(n.get("score"),"score")}</span>'
-                 if label else '<span class="m">● Fetched · not classified</span>')
-        body+=f'<div class="nr"><div class="m">{h(n.get("symbol"))} · {h(n.get("publisher"))} · {h(n.get("timestamp_source"))}</div><div class="nh">{link(n)}</div>{outcome}<div class="m">Fetched: {fmt(n.get("fetched_time") or n.get("fetched_at") or n.get("available_at"))} · Published: {fmt(n.get("published_at"))}</div></div>'
-    return '<div class="card"><div class="ttl">'+h(title)+'</div><div class="m">Newest fetched first · sentiment only after Silver classification</div><div class="scroll">'+(body or 'No fetched news available yet.')+'</div></div>'
+        outcome=(f'<span class="{sentiment(label)}">● {h(label.title())} · {number(n.get("score"),"score")}</span>'
+                 if label else '')
+        body+=f'<div class="nr"><div class="m">{h(n.get("symbol"))} · {h(n.get("publisher"))}</div><div class="nh">{link(n)}</div>{outcome}<div class="m">{fmt(n.get("published_at"))}</div></div>'
+    return '<div class="card"><div class="ttl">'+h(title)+'</div><div class="scroll">'+(body or 'No classified news available yet.')+'</div></div>'
 def status():
-    return '<div class="status cap"><span class="pos">'+('● AUTO-REFRESH ON' if refresh else 'AUTO-REFRESH OFF')+'</span><span>Dashboard refreshed: '+fmt(now())+'</span></div>'
+    return '<div class="status cap"><span></span><span>Updated '+fmt(now())+'</span></div>'
 def freshness(at):
     if at is None: return 'Waiting for processed prices'
     age=max(0,(now()-at).total_seconds())
@@ -225,9 +213,9 @@ def market():
         AND silver_projected_at IS NOT NULL AND (published_at>=now()-(%s*interval '1 hour') OR available_at>=now()-interval '24 hours')
         ORDER BY fetched_at DESC,silver_projected_at DESC LIMIT 1)n ON true ORDER BY a.symbol""",(recent_limit(now()),))
     news=fetched_news()
-    overview=gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score','Observation age'],
+    overview=gridtable('Market overview',['Ticker','Price (₹)','Sentiment','Score'],
         [[cell(r['symbol']),num(r['price'],'price'),
-          (h(r['sentiment'].title() if r['sentiment'] else None),sentiment(r['sentiment'])),num(r['score'],'score'),cell(freshness(r['event_time']))] for r in rows])
+          (h(r['sentiment'].title() if r['sentiment'] else None),sentiment(r['sentiment'])),num(r['score'],'score')] for r in rows])
     alerts=cached("""WITH movement AS (
         SELECT symbol,(array_agg(open ORDER BY bar_start))[1] AS first_price,
         (array_agg(close ORDER BY bar_start DESC))[1] AS last_price,max(last_event_time) AS price_time
@@ -239,20 +227,20 @@ def market():
             AND published_at<=m.price_time AND available_at<=m.price_time ORDER BY published_at DESC LIMIT 1)n ON true
         WHERE abs(100*(m.last_price/nullif(m.first_price,0)-1))>=0.1
         ORDER BY abs(100*(m.last_price/nullif(m.first_price,0)-1)) DESC LIMIT 20""")
-    alert_table=gridtable('Movement alerts · provisional, ≥0.1%',['Ticker','Move %','Price','Related news','Sentiment'],
+    alert_table=gridtable('Movement alerts (≥0.1%)',['Ticker','Move %','Price','Related news','Sentiment'],
         [[cell(r['symbol']),num(r['change_pct'],'pct'),num(r['last_price'],'price'),(link(r),''),cell(r['sentiment'])] for r in alerts],220)
     html(status()+cards([('Tracked securities',len(rows),''),('Positive sentiment',sum(r['sentiment']=='positive' for r in rows),'pos'),
        ('Negative sentiment',sum(r['sentiment']=='negative' for r in rows),'neg'),('Neutral sentiment',sum(r['sentiment']=='neutral' for r in rows),'neu')])+
 
        '<div class="g2">'+overview+news_panel(news)+'</div>'+alert_table)
-def analytics(hours, follow=True, event_mode='Fetched'):
+def analytics(hours, follow=True):
     keepalive()
     latest=cached("""SELECT m.price,m.event_time,m.processed_at,g.window_end,g.close,g.win_pct
         FROM (SELECT %s::text AS symbol) s LEFT JOIN latest_market m USING(symbol)
         LEFT JOIN LATERAL(SELECT window_end,close,100*(close/nullif(open,0)-1) AS win_pct FROM gold_stock
         WHERE symbol=s.symbol ORDER BY window_end DESC LIMIT 1)g ON true""",(symbol,))[0]
-    news=latest_news(symbol)
     feed=fetched_news(symbol)
+    news=feed
     article=news[0] if news else {}
     search_mark('processed_price',latest['event_time'] is not None and (now()-latest['event_time']).total_seconds()<=30)
     search_mark('committed_news',bool(news))
@@ -260,7 +248,7 @@ def analytics(hours, follow=True, event_mode='Fetched'):
        ('5m window change',number(latest['win_pct'],'pct'),signed(latest['win_pct'])),
        ('Latest news sentiment',str(article.get('sentiment') or '—').title(),sentiment(article.get('sentiment'))),
        ('FinBERT score',number(article.get('score'),'score'),'')])+
-       '<div class="cap">Window end: '+fmt(latest['window_end'])+' · Latest processed price: '+number(latest['price'],'price')+' · Observation: '+fmt(latest['event_time'])+' · Price projection: '+fmt(latest['processed_at'])+' · '+h(freshness(latest['event_time']))+'</div>')
+       ('<div class="cap">Price updates delayed · Last update: '+fmt(latest['event_time'])+'</div>' if latest['event_time'] and (now()-latest['event_time']).total_seconds()>30 else ''))
     # Query only the selected range. A stale observation remains visibly stale.
     anchor=now()
     if not follow and latest['event_time'] and (anchor-latest['event_time']).total_seconds()>30:
@@ -306,6 +294,15 @@ def analytics(hours, follow=True, event_mode='Fetched'):
         live=live[live.event_time<samples.event_time.min()]
     last=frame([{'event_time':latest['event_time'],'price':latest['price']}]) if latest['event_time'] and latest['price'] is not None else pd.DataFrame()
     series=clean_series(pd.concat([live,samples,last],ignore_index=True))
+    # Downsample for rendering only: retain actual observed prices, not synthetic averages.
+    # A short live view uses 5-second closes; longer views use wider intervals.
+    if len(series)>2:
+        span=(series.event_time.max()-series.event_time.min()).total_seconds()
+        step=max(5,int(__import__('math').ceil(span/180/5))*5)
+        last_point=series.tail(1)
+        series=(series.assign(_bucket=series.event_time.dt.floor(f'{step}s'))
+                .drop_duplicates('_bucket',keep='last').drop(columns='_bucket'))
+        series=clean_series(pd.concat([series,last_point],ignore_index=True))
     fig=go.Figure()
     view_start=cutoff
     if follow and not series.empty:
@@ -329,51 +326,61 @@ def analytics(hours, follow=True, event_mode='Fetched'):
         fig.add_trace(go.Scatter(x=[clock(series.event_time.iloc[-1])],y=[series.price.iloc[-1]],mode='markers',
             marker=dict(size=8,color='#2563A6',line=dict(color='white',width=1.5)),showlegend=False,
             hovertemplate='Latest ₹%{y:,.2f}<extra></extra>'))
+    # Keep a small set of actual finalized closes; never overlay another price line.
     if not stock.empty:
-        fig.add_trace(go.Scatter(x=[clock(t) for t in stock.event_time],y=stock.price,mode='markers',
-            name='Finalized Gold close',marker=dict(symbol='diamond-open',color='#334155',size=8,line=dict(width=1.6)),
-            hovertemplate='5m Gold close ₹%{y:,.2f}<br>Window end %{x|%H:%M:%S} IST<extra></extra>'))
-    event_field={'Published':'published_at','Fetched':'fetched_at','Silver projected':'silver_projected_at'}[event_mode]
-    visible_news=[]
+        gold_points=stock[stock.event_time>=view_start]
+        if len(gold_points)>6:
+            stride=max(1,int(__import__('math').ceil(len(gold_points)/5)))
+            gold_points=pd.concat([gold_points.iloc[::stride],gold_points.tail(1)]).drop_duplicates('event_time')
+        if not gold_points.empty:
+            fig.add_trace(go.Scatter(x=[clock(t) for t in gold_points.event_time],y=gold_points.price,mode='markers',
+                name='5m close',marker=dict(symbol='diamond-open',color='#334155',size=7,line=dict(width=1.2)),
+                hovertemplate='Finalized close ₹%{y:,.2f}<br>%{x|%H:%M:%S} IST<extra></extra>'))
+    # At most six event markers. Group articles fetched in the same minute;
+    # a dot represents the latest classified headline in its group.
+    grouped={}
     for r in articles:
+        if not r.get('fetched_at'): continue
+        at=pd.Timestamp(r['fetched_at'])
+        if not view_start<=at<=anchor: continue
+        key=at.floor('min')
+        grouped.setdefault(key,[]).append(r)
+    visible_news=[]
+    for _,items in sorted(grouped.items(),reverse=True)[:6]:
+        r=dict(max(items,key=lambda a:a['fetched_at']))
+        r['group_count']=len(items)
         r['marker_price']=None
-        at=pd.Timestamp(r[event_field]) if r.get(event_field) else None
-        if at is None or not view_start<=at<=anchor: continue
-        visible_news.append(r)
+        at=pd.Timestamp(r['fetched_at'])
         if not series.empty:
             before=series[series.event_time<=at]
             if not before.empty:
                 p=before.iloc[-1]
                 if (at-p.event_time).total_seconds()<=15:
                     r['marker_price']=float(p.price)
+        visible_news.append(r)
     for label,color in [('positive','#16805D'),('negative','#C44444'),('neutral','#A47725')]:
         matches=[r for r in visible_news if r['sentiment']==label]
         if not matches: continue
-        custom=[[r['score'],fmt(r['published_at']),fmt(r['silver_projected_at']),fmt(r['fetched_at'])] for r in matches]
-        fig.add_trace(go.Scatter(x=[clock(r[event_field]) for r in matches],y=[.5]*len(matches),
-            yaxis='y2',mode='markers',name=label.title()+' news',
-            marker=dict(color=color,size=10,symbol='circle',line=dict(color='white',width=1)),
-            text=[h(r['headline']) for r in matches],customdata=custom,
-            hovertemplate='%{text}<br>Published %{customdata[1]}<br>Fetched %{customdata[3]}<br>Classified %{customdata[2]}<br>Score %{customdata[0]:.3f}<extra>News event</extra>'))
-        matched=[r for r in matches if r['marker_price'] is not None]
-        if matched:
-            fig.add_trace(go.Scatter(x=[clock(r[event_field]) for r in matched],y=[r['marker_price'] for r in matched],
-                mode='markers',showlegend=False,marker=dict(color=color,size=10,line=dict(color='white',width=1.5)),
-                text=[h(r['headline']) for r in matched],hovertemplate='%{text}<br>Nearest earlier processed price ₹%{y:,.2f}<extra>Temporal context, not causation</extra>'))
-    pending=[r for r in feed if not r['classified'] and r.get('fetched_time')
-             and view_start<=r['fetched_time']<=anchor]
-    if pending and event_mode!='Published':
-        fig.add_trace(go.Scatter(x=[clock(r['fetched_time']) for r in pending],y=[.5]*len(pending),yaxis='y2',
-            mode='markers',name='Fetched · not classified',marker=dict(color='#94A3B8',symbol='circle-open',size=8),
-            text=[h(r['headline']) for r in pending],hovertemplate='%{text}<extra>Fetched, not classified</extra>'))
+        for on_price in (True,False):
+            selected=[r for r in matches if (r['marker_price'] is not None)==on_price]
+            if not selected: continue
+            fig.add_trace(go.Scatter(x=[clock(r['fetched_at']) for r in selected],
+                y=[r['marker_price'] if on_price else .5 for r in selected],yaxis='y' if on_price else 'y2',
+                mode='markers',name=label.title(),legendgroup=label,
+                showlegend=on_price or not any(r['marker_price'] is not None for r in matches),
+                marker=dict(color=color,size=10,line=dict(color='white',width=1.3)),
+                text=[h(r['headline']) for r in selected],
+                customdata=[[r['score'],fmt(r['published_at']),fmt(r['fetched_at']),r['group_count']] for r in selected],
+                hovertemplate='%{text}<br>Score %{customdata[0]:.3f}<br>Published %{customdata[1]}<br>Fetched %{customdata[2]}<br>Articles in minute: %{customdata[3]}<extra>News event</extra>'))
+    rail=any(r['marker_price'] is None for r in visible_news)
     revision=symbol+str(hours)+str(follow)
     fig.update_layout(height=440,template='plotly_white',paper_bgcolor='white',plot_bgcolor='white',
         margin=dict(l=64,r=20,t=58,b=54),font=dict(family='Segoe UI, Arial',size=12,color='#475569'),
         hovermode='closest',legend=dict(orientation='h',y=1.13,x=0,font=dict(size=11)),
-        yaxis=dict(domain=[.17,1],title='Price (₹)',tickformat=',.2f',gridcolor='#E8EDF3',fixedrange=follow,zeroline=False),
+        yaxis=dict(domain=[.16,1] if rail else [0,1],title='Price (₹)',tickformat=',.2f',gridcolor='#E8EDF3',fixedrange=follow,zeroline=False),
         yaxis2=dict(domain=[0,.10],range=[0,1],showticklabels=False,showgrid=False,zeroline=False,
-            title='News',fixedrange=True,anchor='x'),
-        xaxis=dict(anchor='y2',title='Time (IST)',tickformat='%H:%M:%S',showgrid=False,showspikes=True,
+            title='News',fixedrange=True,anchor='x',visible=rail),
+        xaxis=dict(anchor='y2' if rail else 'y',title='Time (IST)',tickformat='%H:%M:%S',showgrid=False,showspikes=True,
             spikemode='across',spikedash='dot',fixedrange=follow),
         dragmode=False if follow else 'pan',uirevision=revision)
     if follow:
@@ -395,34 +402,23 @@ def analytics(hours, follow=True, event_mode='Fetched'):
     with left:
         with st.container(border=True):
             st.markdown('**'+symbol+' · Price movement & news events**')
-            if not series.empty or not stock.empty or visible_news or pending:
+            if not series.empty or not stock.empty or visible_news:
                 st.plotly_chart(fig,width='stretch',key='price-news',
                     config={'scrollZoom':False,'displaylogo':False,'doubleClick':False if follow else 'reset','displayModeBar':not follow})
             else: html(waiting('Waiting for the first processed stock observation'))
-            st.caption('Blue = processed price · Diamonds = finalized Gold closes · Coloured dots = classified news · Grey dots = unclassified fetched news · Dotted gaps are unobserved.')
-            if not series.empty:
-                st.caption('Latest observation: '+fmt(series.event_time.max()))
-            st.caption('News axis: '+event_mode+' time (IST). News arrival is not evidence of a price reaction.')
-            st.caption(f'{len(visible_news)} classified news events in view · {len(pending) if event_mode!="Published" else 0} unclassified fetched events')
+            if visible_news:
+                st.caption('News dots show the latest classified headline per minute, by fetch time.')
     with right:
-        html(news_panel(feed,'Latest fetched news · '+symbol))
-        provider=cached("SELECT status,detail,updated_at FROM provider_status WHERE symbol=%s AND kind='news'",(symbol,))
-        if provider:
-            st.caption('News provider: '+str(provider[0]['status'])+' · '+str(provider[0]['detail']))
-        elif not feed: st.caption('News request pending')
+        html(news_panel(feed,'Latest market news · '+symbol))
     search_mark('price_chart',not series.empty and (now()-series.event_time.max()).total_seconds()<=30)
     provisional=provisional_window(symbol,now())
     search_mark('provisional_correlation',bool(provisional['ticks'] and provisional['articles'] and provisional['mean_sentiment'] is not None))
-    html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m ret %','Finalized Gold window (IST)','Published (IST)'],
+    html(gridtable('News and observed price reaction',['News headline','Sentiment','Score','Ref price','5m return','Window (IST)','Published (IST)'],
         [[(link(r),''),(h(r['sentiment']),sentiment(r['sentiment'])),num(r['score'],'score'),num(r['ref_price'],'price'),
-          num(r['ret5'],'pct'),cell((fmt(r['gold_window_start'])+' – '+r['gold_window_end'].astimezone(IST).strftime('%H:%M:%S')+(' · Joined window' if r['gold_integrated'] else ' · Stock only')) if r['gold_window_end'] else 'Not finalized / no match'),cell(fmt(r['published_at']))] for r in articles[:30]],300)+
-        
-        
-        '<div class="cap">Open window: '+fmt(provisional['window_start'])+' – '+fmt(provisional['window_end'])+
-        ' · Processed ticks: '+h(provisional['ticks'])+' · Return: '+number(provisional['return_pct'],'pct')+
-        ' · Mean sentiment: '+number(provisional['mean_sentiment'],'score')+'</div>')
-    with st.expander('Finalized Gold windows · 5m / 1m slide / 10m watermark'):
-        html(stock_gold_table(stock_gold_rows(symbol))+gold_table(gold_rows(symbol)))
+          num(r['ret5'],'pct'),cell((fmt(r['gold_window_start'])+' – '+r['gold_window_end'].astimezone(IST).strftime('%H:%M:%S')+(' · Joined window' if r['gold_integrated'] else ' · Stock only')) if r['gold_window_end'] else '—'),cell(fmt(r['published_at']))] for r in articles[:30]],300)+
+        '')
+    with st.expander('5-minute stock windows'):
+        html(stock_gold_table(stock_gold_rows(symbol)))
     search_report()
 @st.cache_data(ttl=10,show_spinner=False,max_entries=8)
 def cached_summary(rid): return summarize(rid)
@@ -466,7 +462,7 @@ def audit():
     st.caption('Current run · '+str(rid or 'No run recorded')+' · durations in seconds; absent stages are not zero-duration batches.')
     table(all_stats)
 
-html('<div class="hd"><div><span class="logo">FinTel</span><span class="sub">Market Intelligence</span></div><div class="m">GOLD V6 | NSE · <strong class="'+('neu' if MODE=='sim' else 'pos')+'">● '+('SIMULATED MARKET' if MODE=='sim' else 'LIVE MARKET')+'</strong> · IST</div></div>')
+html('<div class="hd"><div><span class="logo">FinTel</span><span class="sub">Market Intelligence</span></div><div><strong class="'+('neu' if MODE=='sim' else 'pos')+'">● '+('SIMULATED MARKET' if MODE=='sim' else 'LIVE MARKET')+'</strong></div></div>')
 nav,control=st.columns([7,3])
 with nav:
     page=st.segmented_control('Navigation',['Dashboard','Analytics','Audit'],default='Dashboard',label_visibility='collapsed')
@@ -493,13 +489,12 @@ if page=='Analytics':
                 st.session_state.last_renew=time.monotonic()
     with right:
         choice=st.segmented_control('Range',['15M','30M','1H','1D','1W'],default='30M')
-        follow=st.toggle('Follow latest · fixed axes',value=True)
-        event_mode=st.radio('News event time',['Fetched','Published','Silver projected'],index=0,horizontal=True)
+        follow=st.toggle('Follow latest',value=True)
     if symbol:
         @st.fragment(run_every=interval)
         def analytics_panel():
             search_status()
-            analytics({'15M':.25,'30M':.5,'1H':1,'1D':24,'1W':168}.get(choice,24),follow,event_mode)
+            analytics({'15M':.25,'30M':.5,'1H':1,'1D':24,'1W':168}.get(choice,24),follow)
         analytics_panel()
     else: st.caption('Select a company to see its analytics.')
 elif page=='Audit':
