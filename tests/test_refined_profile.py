@@ -54,3 +54,25 @@ def test_slow_log_records_completion_without_treating_producer_interval_as_sla(m
     events.clear()
     summary.write_batch(dict(row,stage='producer_stock',duration_ms=5000))
     assert [name for name,_ in events]==['LAYER_PERFORMANCE.log']
+
+
+def test_final_news_quality_and_recency_query():
+    from fintel_v6.common.news import newsworthy, search_phrase
+    assert not newsworthy('Adani Ports Stock Forecast & Analyst Predictions')
+    assert not newsworthy('Kaushalya Seasonal returns chart - Yahoo Finance UK')
+    assert not newsworthy('Reliance Share Price Today - Upstox')
+    assert newsworthy('Adani Ports reports operating results for November')
+    assert newsworthy('TCS Q2 earnings beat estimates')
+    assert search_phrase('Tata Consultancy Services Limited','TCS').endswith('when:3d')
+
+def test_simulation_starts_at_open_and_resumes():
+    from fintel_v6.common.providers import Simulator
+    ref={'open':100.,'close':110.}
+    sim=Simulator(ref,123)
+    first=sim.next('TEST','run',1,now())
+    assert first['price']==100.
+    assert first['mode']=='sim'
+    second=sim.next('TEST','run',2,now())
+    assert second['price']>0 and first['event_id']!=second['event_id']
+    resumed=Simulator(dict(ref,resume_price=107.5),123)
+    assert resumed.next('TEST','run2',1,now())['price']==107.5
