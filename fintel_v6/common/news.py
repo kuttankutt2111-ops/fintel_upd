@@ -62,11 +62,25 @@ def fetch_query(symbol, phrase):
 def fetch(row, urgent=False, on_entries=None):
     symbol = row['symbol']
     company = search_phrase(row['name'], symbol)
+    def with_fallback(entries):
+        aliases=row.get('aliases') or [row['name'],symbol]
+        if not urgent or any(e.get('published_at') and discovery_status(e,aliases) for e in entries):
+            return entries
+        # One bounded older-context query, only for an urgent search.
+        # A fallback network failure must not discard the primary RSS results.
+        try:
+            fallback=fetch_query(symbol,company.replace('when:3d','when:7d'))
+        except (requests.RequestException,ValueError,OSError):
+            return entries
+        if on_entries is not None:
+            on_entries(fallback)
+        return entries+fallback
+
     if not urgent or company == f'"{symbol}" when:3d':
         entries = fetch_query(symbol, company)
         if on_entries is not None:
             on_entries(entries)
-        return entries
+        return with_fallback(entries)
     with ThreadPoolExecutor(max_workers=2) as pool:
         requests_by_query = [pool.submit(fetch_query, symbol, phrase)
                              for phrase in (company, f'"{symbol}" shares when:3d')]
@@ -84,12 +98,7 @@ def fetch(row, urgent=False, on_entries=None):
         if len(failures) == len(requests_by_query):
             raise failures[0]
         entries = [entry for request in requests_by_query for entry in results.get(request, ())]
-    if not any(e.get('published_at') and discovery_status(e,row.get('aliases') or [row['name'],symbol]) for e in entries):
-        fallback = fetch_query(symbol, company.replace('when:3d','when:7d'))
-        if on_entries is not None:
-            on_entries(fallback)
-        entries.extend(fallback)
-    return entries
+    return with_fallback(entries)
 
 def normalized(text):
     return ' '.join(re.findall(r'[^\W_]+', text.casefold()))
